@@ -4,7 +4,8 @@ Unwritten issuing-bank evidence preferences drive a >35-point win-rate spread ac
 
 ## Live Demo
 
-- **Frontend:** [LIVE_VERCEL_URL]
+- **Frontend:** https://clawback-murex.vercel.app
+- **Backend API:** https://clawback-xj39.onrender.com
 
 What to click in 10 seconds:
 - **Try `$20` vs. `$125` gate:** In the Live Dispute Simulator, switch the amount to `$20` to flip triage live from `FIGHT` to `ALERT (NEGATIVE ROI)`, then restore `$125`.
