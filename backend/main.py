@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,6 +24,10 @@ load_dotenv()
 
 DB_PATH = Path(__file__).resolve().parent / "clawback_memory.db"
 HINDSIGHT_BANK_ID = "clawback-dispute-ops"
+
+_AUDIT_CACHE: dict[str, "AuditResponse"] = {}
+_UNAVAILABLE_MODELS: set[str] = set()
+_GROQ_COOLDOWN_UNTIL: float = 0.0
 
 
 class DisputePayload(BaseModel):
@@ -180,6 +185,7 @@ class HindsightBridge:
             os.getenv("HINDSIGHT_BASE_URL", "https://api.hindsight.vectorize.io").strip()
             or "https://api.hindsight.vectorize.io"
         )
+        self._cloud_cooldown_until = 0.0
 
     def _get_client(self) -> Any | None:
         self.api_key = os.getenv("HINDSIGHT_API_KEY", "").strip()
@@ -187,12 +193,17 @@ class HindsightBridge:
             os.getenv("HINDSIGHT_BASE_URL", "https://api.hindsight.vectorize.io").strip()
             or "https://api.hindsight.vectorize.io"
         )
-        if not self.api_key:
+        if not self.api_key or time.time() < self._cloud_cooldown_until:
             return None
         try:
             from hindsight_client import Hindsight
 
-            return Hindsight(base_url=self.base_url, api_key=self.api_key, timeout=2.5)
+            return Hindsight(
+                base_url=self.base_url,
+                api_key=self.api_key,
+                timeout=1.0,
+                max_attempts=1,
+            )
         except Exception:
             return None
 
@@ -232,11 +243,15 @@ class HindsightBridge:
                     backend_used = "hindsight"
             except Exception:
                 recalled = []
+                self._cloud_cooldown_until = time.time() + 300.0
             finally:
                 try:
                     client.close()
                 except Exception:
                     pass
+
+        if backend_used == "sqlite":
+            start = time.perf_counter()
 
         init_db()
         with sqlite3.connect(DB_PATH) as conn:
@@ -311,12 +326,15 @@ class HindsightBridge:
                     memory_id = f"mem_hs_{str(op_id)[:10]}"
                 backend_used = "hindsight"
             except Exception:
-                pass
+                self._cloud_cooldown_until = time.time() + 300.0
             finally:
                 try:
                     client.close()
                 except Exception:
                     pass
+
+        if backend_used == "sqlite":
+            start = time.perf_counter()
 
         init_db()
         now = time.time()
@@ -347,6 +365,82 @@ class HindsightBridge:
             "tier": tier,
             "latency_ms": elapsed_ms,
             "backend": backend_used,
+        }
+
+    def list_memories(self, bank_id: str, limit: int = 100) -> dict[str, Any]:
+        """List persisted memories from Hindsight Cloud with automatic SQLite fallback."""
+        store_mode: Literal["hindsight_cloud", "sqlite_fallback"] = "sqlite_fallback"
+        items: list[dict[str, Any]] = []
+
+        client = self._get_client()
+        if client is not None:
+            try:
+                response = client.list_memories(bank_id=bank_id, limit=limit)
+                raw_items = getattr(response, "items", None) or []
+                for item in raw_items:
+                    meta = getattr(item, "metadata", None) or {}
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    raw_created = (
+                        getattr(item, "created_at", None)
+                        or getattr(item, "mentioned_at", None)
+                        or getattr(item, "occurred_start", None)
+                    )
+                    if isinstance(raw_created, datetime):
+                        created_at = raw_created.astimezone(timezone.utc).isoformat()
+                    elif raw_created:
+                        created_at = str(raw_created)
+                    else:
+                        created_at = datetime.now(timezone.utc).isoformat()
+                    items.append(
+                        {
+                            "id": str(getattr(item, "id", "") or f"mem_hs_{uuid.uuid4().hex[:8]}"),
+                            "tier": str(meta.get("tier") or getattr(item, "type", None) or "Experiences"),
+                            "content": str(getattr(item, "text", "") or ""),
+                            "issuer_bin": str(meta.get("issuer_bin") or "411111"),
+                            "reason_code": str(meta.get("reason_code") or "10.4"),
+                            "created_at": created_at,
+                        }
+                    )
+                if items:
+                    store_mode = "hindsight_cloud"
+            except Exception:
+                items = []
+                self._cloud_cooldown_until = time.time() + 300.0
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        if store_mode == "sqlite_fallback":
+            init_db()
+            with sqlite3.connect(DB_PATH) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT memory_id, tier, text, issuer_bin, reason_code, created_at
+                    FROM memories
+                    ORDER BY created_at DESC, min_dispute_number DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            items = [
+                {
+                    "id": row[0],
+                    "tier": row[1],
+                    "content": row[2],
+                    "issuer_bin": row[3],
+                    "reason_code": row[4],
+                    "created_at": datetime.fromtimestamp(float(row[5]), tz=timezone.utc).isoformat(),
+                }
+                for row in rows
+            ]
+
+        return {
+            "total_count": len(items),
+            "store_mode": store_mode,
+            "memories": items,
         }
 
 
@@ -632,6 +726,8 @@ def synthesize_with_guard(
     memory_backend: str = "sqlite",
 ) -> AuditResponse:
     """Call Groq with primary/fallback models, validate strict JSON, and enforce zero fabrication."""
+    global _GROQ_COOLDOWN_UNTIL
+
     baseline_fallback = rule_based_checklist(
         dispute=dispute,
         memories=memories,
@@ -640,17 +736,38 @@ def synthesize_with_guard(
         memory_backend=memory_backend,
     )
 
+    cache_key = json.dumps(
+        {
+            "dispute": dispute.model_dump(),
+            "memory_ids": [m["memory_id"] for m in memories],
+            "triage": triage_action,
+            "backend": memory_backend,
+        },
+        sort_keys=True,
+    )
+    cached = _AUDIT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached.model_copy(
+            update={
+                "recall_latency_ms": recall_latency_ms,
+                "memory_trace": baseline_fallback.memory_trace,
+            }
+        )
+
     groq_api_key = os.getenv("GROQ_API_KEY", "").strip()
-    if not groq_api_key:
+    if not groq_api_key or time.time() < _GROQ_COOLDOWN_UNTIL:
         return baseline_fallback
 
     try:
         from groq import Groq
 
-        client = Groq(api_key=groq_api_key, timeout=6.0)
+        client = Groq(api_key=groq_api_key, timeout=3.5, max_retries=0)
     except Exception:
         return baseline_fallback
 
+    compact_example = baseline_fallback.model_dump(
+        exclude={"memory_trace", "memory_backend", "llm_backend"}
+    )
     system_prompt = (
         "You are Clawback, a deterministic payments chargeback operations auditor. "
         "Return ONLY valid JSON matching the exact schema provided. "
@@ -660,24 +777,32 @@ def synthesize_with_guard(
     user_prompt = json.dumps(
         {
             "dispute": dispute.model_dump(),
-            "recalled_memories": memories,
+            "recalled_memories": [
+                {"memory_id": m["memory_id"], "tier": m["tier"], "text": m["text"]}
+                for m in memories
+            ],
             "triage_action": triage_action,
             "recall_latency_ms": recall_latency_ms,
-            "required_json_schema_example": baseline_fallback.model_dump(),
+            "required_json_schema_example": compact_example,
         }
     )
 
     for model_name in ("openai/gpt-oss-120b", "qwen/qwen3-32b"):
+        if model_name in _UNAVAILABLE_MODELS:
+            continue
         try:
-            completion = client.chat.completions.create(
-                model=model_name,
-                temperature=0.0,
-                response_format={"type": "json_object"},
-                messages=[
+            kwargs: dict[str, Any] = {
+                "model": model_name,
+                "temperature": 0.0,
+                "response_format": {"type": "json_object"},
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-            )
+            }
+            if model_name.startswith("openai/"):
+                kwargs["reasoning_effort"] = "low"
+            completion = client.chat.completions.create(**kwargs)
             raw_content = completion.choices[0].message.content or ""
             parsed = AuditResponse.model_validate_json(raw_content)
             parsed.triage_action = triage_action
@@ -689,8 +814,16 @@ def synthesize_with_guard(
             parsed.memory_trace = baseline_fallback.memory_trace
             parsed.memory_backend = memory_backend
             parsed.llm_backend = model_name
-            return enforce_zero_fabrication(parsed, dispute, memories)
-        except Exception:
+            verified = enforce_zero_fabrication(parsed, dispute, memories)
+            _AUDIT_CACHE[cache_key] = verified
+            return verified
+        except Exception as exc:
+            err_str = str(exc).lower()
+            if "model_not_found" in err_str or "404" in err_str:
+                _UNAVAILABLE_MODELS.add(model_name)
+            elif "429" in err_str or "rate" in err_str:
+                _GROQ_COOLDOWN_UNTIL = time.time() + 15.0
+                break
             continue
 
     return baseline_fallback
@@ -704,10 +837,18 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Clawback Dispute Defense Workbench", lifespan=lifespan)
 
+_raw_origins = os.getenv("ALLOWED_ORIGINS", "*").strip()
+_allow_origins = (
+    ["*"]
+    if not _raw_origins or _raw_origins == "*"
+    else [origin.strip() for origin in _raw_origins.split(",") if origin.strip()]
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allow_origins,
+    allow_origin_regex=r"^https://.*\.vercel\.app$",
+    allow_credentials=_allow_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -720,6 +861,12 @@ def get_presets() -> dict[str, Any]:
         "presets": list(PRESETS.values()),
         "win_curve": get_win_curve(),
     }
+
+
+@app.get("/memories")
+def get_memories(limit: int = 100) -> dict[str, Any]:
+    """Return persisted memories from Hindsight Cloud with SQLite fallback."""
+    return hindsight.list_memories(bank_id=HINDSIGHT_BANK_ID, limit=limit)
 
 
 @app.post("/analyze", response_model=AuditResponse)
@@ -787,6 +934,7 @@ def log_outcome(outcome: DisputeOutcome) -> dict[str, Any]:
         dispute_number=outcome.dispute_number,
         tier=tier,
     )
+    _AUDIT_CACHE.clear()
 
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute(

@@ -5,18 +5,24 @@ import {
   AlertTriangle,
   CheckCircle2,
   Database,
+  Download,
   Lock,
   Moon,
+  Plus,
+  Printer,
+  RefreshCw,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sun,
   Terminal,
   TrendingUp,
+  X,
 } from "lucide-react";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_URL?.replace(/\/$/, "") || "http://127.0.0.1:8000";
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"
+).replace(/\/$/, "");
 
 interface PriorOrder {
   order_id: string;
@@ -131,9 +137,25 @@ interface FeedbackResponse {
   trace_entry: MemoryTraceEntry;
 }
 
+interface MemoryBankItem {
+  id: string;
+  tier: string;
+  content: string;
+  issuer_bin: string;
+  reason_code: string;
+  created_at: string;
+}
+
+interface MemoriesResponse {
+  total_count: number;
+  store_mode: "hindsight_cloud" | "sqlite_fallback";
+  memories: MemoryBankItem[];
+}
+
 const TIER_LABELS: Record<string, string> = {
   "World Facts": "Official Visa Rule",
   Experiences: "Past Dispute",
+  Observations: "Observed Pattern",
   "Mental Models": "Bank Habit Learned",
 };
 
@@ -156,7 +178,57 @@ export default function WorkbenchPage() {
   const [gpsAttached, setGpsAttached] = useState<boolean>(false);
   const [packetToast, setPacketToast] = useState<string | null>(null);
   const [darkMode, setDarkMode] = useState<boolean>(false);
+
+  const [memoryDrawerOpen, setMemoryDrawerOpen] = useState<boolean>(false);
+  const [memoryBank, setMemoryBank] = useState<MemoriesResponse | null>(null);
+  const [loadingMemories, setLoadingMemories] = useState<boolean>(false);
+
+  const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
+  const [customDispute, setCustomDispute] = useState<DisputePayload | null>(null);
+  const [customForm, setCustomForm] = useState({
+    dispute_id: "DSP-CUSTOM-01",
+    issuer_bin: "411111",
+    reason_code: "10.4" as "10.4" | "4837",
+    amount_usd: "125.00",
+    device_fingerprint: "fp_custom_8a2f",
+    ip_address: "198.51.100.77",
+    carrier_tracking_id: "1Z999AA10998877665",
+    carrier_gps_attached: false,
+  });
+
   const analyzeSeqRef = useRef<number>(0);
+  const auditCacheRef = useRef<Map<string, AuditResponse>>(new Map());
+  const abortCtrlRef = useRef<AbortController | null>(null);
+  const amountDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const fetchMemories = useCallback(async () => {
+    setLoadingMemories(true);
+    try {
+      const res = await fetch(`${API_BASE}/memories`);
+      if (!res.ok) return;
+      const data: MemoriesResponse = await res.json();
+      setMemoryBank(data);
+    } catch {
+      // Keep previous count if backend is unreachable
+    } finally {
+      setLoadingMemories(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchMemories();
+  }, [fetchMemories]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCustomModalOpen(false);
+        setMemoryDrawerOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     try {
@@ -181,7 +253,26 @@ export default function WorkbenchPage() {
     });
   };
 
+  const getCacheKey = (d: DisputePayload) =>
+    `${d.preset_id}:${d.amount_usd}:${d.carrier_gps_attached}:${[...d.submitted_fields].sort().join(",")}`;
+
   const runAnalyze = useCallback(async (dispute: DisputePayload) => {
+    const key = getCacheKey(dispute);
+    const cached = auditCacheRef.current.get(key);
+    if (cached) {
+      abortCtrlRef.current?.abort();
+      analyzeSeqRef.current += 1;
+      setAudit(cached);
+      setTraceLog(cached.memory_trace || []);
+      setAnalyzing(false);
+      setErrorMsg(null);
+      return;
+    }
+
+    abortCtrlRef.current?.abort();
+    const controller = new AbortController();
+    abortCtrlRef.current = controller;
+
     const seq = ++analyzeSeqRef.current;
     setAnalyzing(true);
     setErrorMsg(null);
@@ -190,15 +281,18 @@ export default function WorkbenchPage() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(dispute),
+        signal: controller.signal,
       });
       if (!res.ok) {
         throw new Error(`Analyze failed (${res.status})`);
       }
       const data: AuditResponse = await res.json();
+      auditCacheRef.current.set(key, data);
       if (seq !== analyzeSeqRef.current) return;
       setAudit(data);
       setTraceLog(data.memory_trace || []);
     } catch (err) {
+      if (err instanceof Error && err.name === "AbortError") return;
       if (seq !== analyzeSeqRef.current) return;
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to reach Clawback backend"
@@ -256,6 +350,10 @@ export default function WorkbenchPage() {
   }, [runAnalyze]);
 
   const handleSelectPreset = async (preset: PresetItem) => {
+    if (amountDebounceRef.current) {
+      clearTimeout(amountDebounceRef.current);
+      amountDebounceRef.current = null;
+    }
     setActivePresetId(preset.preset_id);
     setActiveDispute(preset.dispute);
     setAmountInput(preset.dispute.amount_usd.toFixed(2));
@@ -270,6 +368,10 @@ export default function WorkbenchPage() {
 
   const handleAmountChange = async (rawValue: string, quickValue?: number) => {
     if (!activeDispute) return;
+    if (amountDebounceRef.current) {
+      clearTimeout(amountDebounceRef.current);
+      amountDebounceRef.current = null;
+    }
     if (quickValue !== undefined) {
       setAmountInput(quickValue.toFixed(2));
       const nextDispute: DisputePayload = {
@@ -278,6 +380,27 @@ export default function WorkbenchPage() {
       };
       setActiveDispute(nextDispute);
       setPacketToast(null);
+      if (audit) {
+        const nextTriage: "FIGHT" | "ALERT" =
+          quickValue < 35 || nextDispute.win_prob_estimate < 0.25
+            ? "ALERT"
+            : "FIGHT";
+        setAudit({
+          ...audit,
+          triage_action: nextTriage,
+          clawback_audit: {
+            ...audit.clawback_audit,
+            upload_blocked:
+              nextTriage === "ALERT" || audit.missing_fields.length > 0,
+            status_label:
+              nextTriage === "ALERT"
+                ? "ALERT (NEGATIVE ROI)"
+                : audit.missing_fields.length > 0
+                ? "BLOCKED: UPLOAD SLOT PROTECTED"
+                : "READY TO SUBMIT · 1/1 UPLOAD SLOT UNLOCKED",
+          },
+        });
+      }
       await runAnalyze(nextDispute);
       return;
     }
@@ -291,7 +414,9 @@ export default function WorkbenchPage() {
     };
     setActiveDispute(nextDispute);
     setPacketToast(null);
-    await runAnalyze(nextDispute);
+    amountDebounceRef.current = setTimeout(() => {
+      void runAnalyze(nextDispute);
+    }, 160);
   };
 
   const handleToggleGps = async (checked: boolean) => {
@@ -310,6 +435,28 @@ export default function WorkbenchPage() {
       submitted_fields: nextFields,
     };
     setActiveDispute(nextDispute);
+    if (audit) {
+      const nextMissing = checked
+        ? audit.missing_fields.filter((m) => !m.toLowerCase().includes("gps"))
+        : activeDispute.dispute_number >= 5
+        ? ["Missing: carrier GPS coordinates"]
+        : audit.missing_fields;
+      const blocked = audit.triage_action === "ALERT" || nextMissing.length > 0;
+      setAudit({
+        ...audit,
+        missing_fields: nextMissing,
+        clawback_audit: {
+          ...audit.clawback_audit,
+          upload_blocked: blocked,
+          status_label:
+            audit.triage_action === "ALERT"
+              ? "ALERT (NEGATIVE ROI)"
+              : nextMissing.length > 0
+              ? "BLOCKED: UPLOAD SLOT PROTECTED"
+              : "READY TO SUBMIT · 1/1 UPLOAD SLOT UNLOCKED",
+        },
+      });
+    }
     await runAnalyze(nextDispute);
   };
 
@@ -318,6 +465,86 @@ export default function WorkbenchPage() {
     setPacketToast(
       `Packet submitted · ${activeDispute.dispute_id} (${activeDispute.card_network} ${activeDispute.reason_code}, $${activeDispute.amount_usd.toFixed(2)}) · 1/1 upload slot used`
     );
+  };
+
+  const handleDownloadJson = () => {
+    if (!activeDispute || !audit) return;
+    const packet = {
+      exported_at: new Date().toISOString(),
+      dispute: activeDispute,
+      audit,
+      verified_evidence: {
+        checklist: audit.clawback_audit.checklist,
+        ce3_prior_orders: audit.ce3_prior_orders,
+        submitted_fields: activeDispute.submitted_fields,
+      },
+      cited_memory_ids: audit.cited_memory_ids,
+    };
+    const blob = new Blob([JSON.stringify(packet, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `clawback-packet-${activeDispute.dispute_id}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setPacketToast(`Exported clawback-packet-${activeDispute.dispute_id}.json`);
+  };
+
+  const handlePrintDossier = () => {
+    window.print();
+  };
+
+  const handleOpenMemoryDrawer = () => {
+    setMemoryDrawerOpen(true);
+    void fetchMemories();
+  };
+
+  const handleCustomSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedAmount = Number.parseFloat(customForm.amount_usd);
+    const amountUsd = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? parsedAmount : 125.0;
+    const isMastercard = customForm.reason_code === "4837";
+    const gpsOn = customForm.carrier_gps_attached;
+    const submittedFields = [
+      "order_receipt",
+      "avs_match",
+      "carrier_tracking_id",
+      ...(gpsOn ? ["carrier_gps_coordinates"] : []),
+    ];
+    const nextDispute: DisputePayload = {
+      dispute_id: customForm.dispute_id.trim() || "DSP-CUSTOM-01",
+      preset_id: "custom",
+      dispute_number: 5,
+      amount_usd: amountUsd,
+      card_network: isMastercard ? "Mastercard" : "Visa",
+      reason_code: customForm.reason_code,
+      issuer_bin: customForm.issuer_bin.trim() || "411111",
+      merchant_id: "MRC-88410",
+      order_id: `ORD-${customForm.dispute_id.replace(/\D/g, "") || "99001"}`,
+      customer_email: "buyer.custom@example.com",
+      device_fingerprint: customForm.device_fingerprint.trim() || "fp_custom_8a2f",
+      ip_address: customForm.ip_address.trim() || "198.51.100.77",
+      carrier_tracking_id: customForm.carrier_tracking_id.trim() || null,
+      carrier_gps_attached: gpsOn,
+      billing_address: "500 Howard St, San Francisco, CA 94105",
+      shipping_address: "500 Howard St, San Francisco, CA 94105",
+      prior_orders: [],
+      submitted_fields: submittedFields,
+      win_prob_estimate: 0.54,
+    };
+    setCustomDispute(nextDispute);
+    setActivePresetId("custom");
+    setActiveDispute(nextDispute);
+    setAmountInput(amountUsd.toFixed(2));
+    setGpsAttached(gpsOn);
+    setFeedbackNotice(null);
+    setPacketToast(null);
+    setCustomModalOpen(false);
+    await runAnalyze(nextDispute);
   };
 
   const handleLogFeedback = async (e: React.FormEvent) => {
@@ -346,12 +573,14 @@ export default function WorkbenchPage() {
         throw new Error(`Feedback failed (${res.status})`);
       }
       const data: FeedbackResponse = await res.json();
+      auditCacheRef.current.clear();
       setWinCurve(data.win_curve);
       setTraceLog((prev) => [...prev, data.trace_entry]);
       setFeedbackNotice(
         `Retained ${decision} outcome on BIN ${data.updated_bin} -> ${data.memory_id} (${data.latency_ms} ms)`
       );
       setRejectionReason("");
+      void fetchMemories();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to log bank decision"
@@ -432,7 +661,7 @@ export default function WorkbenchPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 no-print">
             <div
               className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[12px] font-medium ${
                 darkMode
@@ -443,6 +672,18 @@ export default function WorkbenchPage() {
               <span className="h-2 w-2 rounded-full bg-[#059669]" />
               <span>Hindsight Memory: Active</span>
             </div>
+            <button
+              type="button"
+              onClick={handleOpenMemoryDrawer}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-mono font-medium cursor-pointer transition-colors ${
+                darkMode
+                  ? "border-[#23304A] bg-[#111A2E] text-[#F1F5F9] hover:bg-[#1E293B]"
+                  : "border-[#E2E8F0] bg-[#FFFFFF] text-[#132642] hover:bg-[#F4F7FA]"
+              }`}
+            >
+              <Database className="w-3.5 h-3.5 text-[#059669]" />
+              <span>Memory Bank ({memoryBank?.total_count ?? "–"})</span>
+            </button>
             <button
               type="button"
               onClick={toggleTheme}
@@ -487,9 +728,26 @@ export default function WorkbenchPage() {
 
       {/* Main Content */}
       <main className="max-w-[1440px] w-full mx-auto px-5 py-2.5 flex-1 flex flex-col gap-2.5">
+        {/* Print-only Dossier Header */}
+        {activeDispute && audit && (
+          <div className="print-only border-b border-[#CBD5E1] pb-3 mb-2">
+            <div className="flex items-baseline justify-between">
+              <h2 className="text-[18px] font-semibold text-[#0F172A]">
+                Clawback Representment Dossier — {activeDispute.dispute_id}
+              </h2>
+              <span className="text-[11px] font-mono text-[#475569]">
+                Triage: {audit.triage_action} · Win Est.: {Math.round(audit.win_probability * 100)}%
+              </span>
+            </div>
+            <p className="text-[12px] font-mono text-[#334155] mt-1">
+              {activeDispute.card_network} {activeDispute.reason_code} · BIN {activeDispute.issuer_bin} · ${activeDispute.amount_usd.toFixed(2)} · Order {activeDispute.order_id} · Device {activeDispute.device_fingerprint} · IP {activeDispute.ip_address}
+            </p>
+          </div>
+        )}
+
         {/* Preset Switcher Bar */}
         <section
-          className={`flex flex-wrap items-center justify-between gap-2.5 border rounded-md px-3 py-1.5 ${barPanel}`}
+          className={`flex flex-wrap items-center justify-between gap-2.5 border rounded-md px-3 py-1.5 no-print ${barPanel}`}
         >
           <div className="flex flex-wrap items-center gap-2">
             <span
@@ -504,7 +762,6 @@ export default function WorkbenchPage() {
                   key={preset.preset_id}
                   type="button"
                   onClick={() => handleSelectPreset(preset)}
-                  disabled={analyzing}
                   className={`px-2.5 py-1 rounded text-[12px] font-medium transition-colors cursor-pointer border ${
                     selected
                       ? darkMode
@@ -519,6 +776,29 @@ export default function WorkbenchPage() {
                 </button>
               );
             })}
+            {customDispute && activePresetId === "custom" && (
+              <span
+                className={`px-2.5 py-1 rounded text-[12px] font-medium border ${
+                  darkMode
+                    ? "bg-[#1E3A5F] text-[#F1F5F9] border-[#3B82F6]/60"
+                    : "bg-[#132642] text-[#FFFFFF] border-[#132642]"
+                }`}
+              >
+                Custom Dispute
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => setCustomModalOpen(true)}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[12px] font-medium transition-colors cursor-pointer border border-dashed ${
+                darkMode
+                  ? "bg-[#0F172A] text-[#CBD5E1] border-[#475569] hover:bg-[#1E293B]"
+                  : "bg-[#FFFFFF] text-[#132642] border-[#94A3B8] hover:bg-[#F4F7FA]"
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Custom Dispute</span>
+            </button>
           </div>
 
           {activeDispute && (
@@ -672,7 +952,7 @@ export default function WorkbenchPage() {
 
               {/* Live Dispute Simulator */}
               <div
-                className={`border rounded p-2.5 ${
+                className={`border rounded p-2.5 no-print ${
                   darkMode
                     ? "bg-[#0F172A] border-[#23304A]"
                     : "bg-[#FFFFFF] border-[#CBD5E1]"
@@ -1036,14 +1316,40 @@ export default function WorkbenchPage() {
                         </div>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleSubmitPacket}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#059669] hover:bg-[#047857] text-[#FFFFFF] text-[11.5px] font-medium cursor-pointer shrink-0"
-                    >
-                      <Send className="w-3 h-3" />
-                      Submit Packet
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5 no-print shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleDownloadJson}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer ${
+                          darkMode
+                            ? "bg-[#0F172A] text-[#A7F3D0] border-[#065F46] hover:bg-[#1E293B]"
+                            : "bg-[#FFFFFF] text-[#065F46] border-[#A7F3D0] hover:bg-[#F0FDF4]"
+                        }`}
+                      >
+                        <Download className="w-3 h-3" />
+                        Download JSON
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePrintDossier}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium cursor-pointer ${
+                          darkMode
+                            ? "bg-[#0F172A] text-[#A7F3D0] border-[#065F46] hover:bg-[#1E293B]"
+                            : "bg-[#FFFFFF] text-[#065F46] border-[#A7F3D0] hover:bg-[#F0FDF4]"
+                        }`}
+                      >
+                        <Printer className="w-3 h-3" />
+                        Print / Save PDF
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSubmitPacket}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#059669] hover:bg-[#047857] text-[#FFFFFF] text-[11.5px] font-medium cursor-pointer"
+                      >
+                        <Send className="w-3 h-3" />
+                        Submit Packet
+                      </button>
+                    </div>
                   </div>
                 )
               )}
@@ -1106,7 +1412,7 @@ export default function WorkbenchPage() {
         </section>
 
         {/* Interactive Closed-Loop Bar */}
-        <section className={`border rounded-md px-3.5 py-2 ${barPanel}`}>
+        <section className={`border rounded-md px-3.5 py-2 no-print ${barPanel}`}>
           <form
             onSubmit={handleLogFeedback}
             className="flex flex-wrap items-center justify-between gap-2.5"
@@ -1322,24 +1628,24 @@ export default function WorkbenchPage() {
             </div>
 
             <div
-              className={`border rounded p-2.5 flex-1 flex flex-col justify-end ${innerBox}`}
+              className={`border rounded px-3 py-3 flex-1 flex flex-col justify-center ${innerBox}`}
             >
-              <div className="grid grid-cols-3 gap-4 items-end h-24 pt-1">
+              <div className="grid grid-cols-3 gap-4 items-end">
                 {winCurve.map((pt) => {
                   const isActive =
                     activeDispute?.dispute_number === pt.dispute_number;
                   return (
                     <div
                       key={pt.dispute_number}
-                      className="flex flex-col items-center h-full justify-end gap-1"
+                      className="flex flex-col items-center justify-end gap-1.5"
                     >
                       <span
-                        className={`text-[11.5px] font-mono font-semibold ${headingInk}`}
+                        className={`text-[11.5px] font-mono font-semibold leading-none ${headingInk}`}
                       >
                         {pt.win_rate}%
                       </span>
                       <div
-                        className={`w-full max-w-[60px] rounded-t h-14 flex items-end overflow-hidden border ${
+                        className={`w-full max-w-[64px] rounded-t h-20 flex items-end overflow-hidden border ${
                           darkMode
                             ? "bg-[#111A2E] border-[#23304A]"
                             : "bg-[#F1F5F9] border-[#E2E8F0]"
@@ -1356,13 +1662,13 @@ export default function WorkbenchPage() {
                           style={{ height: `${Math.min(100, pt.win_rate)}%` }}
                         />
                       </div>
-                      <div className="text-center leading-tight">
+                      <div className="text-center leading-tight space-y-0.5">
                         <div
-                          className={`text-[10.5px] font-mono font-medium ${bodyInk}`}
+                          className={`text-[11px] font-mono font-medium ${bodyInk}`}
                         >
                           {pt.label}
                         </div>
-                        <div className={`text-[9.5px] ${mutedInk}`}>
+                        <div className={`text-[10px] ${mutedInk}`}>
                           {pt.tier}
                         </div>
                       </div>
@@ -1374,6 +1680,376 @@ export default function WorkbenchPage() {
           </div>
         </section>
       </main>
+
+      {/* Custom Dispute Modal */}
+      {customModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1220]/60 p-4 no-print"
+          onClick={() => setCustomModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Custom Dispute"
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-lg rounded-md border overflow-hidden ${
+              darkMode
+                ? "bg-[#111A2E] border-[#23304A] text-[#F1F5F9]"
+                : "bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A]"
+            }`}
+          >
+            <div
+              className={`flex items-center justify-between px-4 py-3 border-b ${
+                darkMode ? "border-[#23304A]" : "border-[#E2E8F0]"
+              }`}
+            >
+              <div>
+                <h3 className={`text-[14.5px] font-semibold ${headingInk}`}>
+                  + Custom Dispute
+                </h3>
+                <p className={`text-[11.5px] ${mutedInk}`}>
+                  Test arbitrary dispute fields live against POST /analyze
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCustomModalOpen(false)}
+                aria-label="Close modal"
+                className={`p-1 rounded border cursor-pointer ${
+                  darkMode
+                    ? "border-[#23304A] text-[#94A3B8] hover:text-[#F1F5F9]"
+                    : "border-[#E2E8F0] text-[#64748B] hover:text-[#0F172A]"
+                }`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCustomSubmit} className="p-4 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    Dispute ID
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={customForm.dispute_id}
+                    onChange={(e) =>
+                      setCustomForm((f) => ({ ...f, dispute_id: e.target.value }))
+                    }
+                    className={`w-full px-2.5 py-1.5 rounded border text-[12px] font-mono focus:outline-none ${
+                      darkMode
+                        ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                        : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    Issuer BIN
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={customForm.issuer_bin}
+                    onChange={(e) =>
+                      setCustomForm((f) => ({ ...f, issuer_bin: e.target.value }))
+                    }
+                    className={`w-full px-2.5 py-1.5 rounded border text-[12px] font-mono focus:outline-none ${
+                      darkMode
+                        ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                        : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    Reason Code
+                  </label>
+                  <select
+                    value={customForm.reason_code}
+                    onChange={(e) =>
+                      setCustomForm((f) => ({
+                        ...f,
+                        reason_code: e.target.value === "4837" ? "4837" : "10.4",
+                      }))
+                    }
+                    className={`w-full px-2.5 py-1.5 rounded border text-[12px] focus:outline-none ${
+                      darkMode
+                        ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                        : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                    }`}
+                  >
+                    <option value="10.4">10.4 — Visa Card-Absent Fraud</option>
+                    <option value="4837">4837 — Mastercard No Cardholder Auth</option>
+                  </select>
+                </div>
+                <div>
+                  <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    Amount ($)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    value={customForm.amount_usd}
+                    onChange={(e) =>
+                      setCustomForm((f) => ({ ...f, amount_usd: e.target.value }))
+                    }
+                    className={`w-full px-2.5 py-1.5 rounded border text-[12px] font-mono focus:outline-none ${
+                      darkMode
+                        ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                        : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    Device Fingerprint
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={customForm.device_fingerprint}
+                    onChange={(e) =>
+                      setCustomForm((f) => ({
+                        ...f,
+                        device_fingerprint: e.target.value,
+                      }))
+                    }
+                    className={`w-full px-2.5 py-1.5 rounded border text-[12px] font-mono focus:outline-none ${
+                      darkMode
+                        ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                        : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    IP Address
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={customForm.ip_address}
+                    onChange={(e) =>
+                      setCustomForm((f) => ({ ...f, ip_address: e.target.value }))
+                    }
+                    className={`w-full px-2.5 py-1.5 rounded border text-[12px] font-mono focus:outline-none ${
+                      darkMode
+                        ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                        : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className={`block text-[11px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                  Tracking ID
+                </label>
+                <input
+                  type="text"
+                  value={customForm.carrier_tracking_id}
+                  onChange={(e) =>
+                    setCustomForm((f) => ({
+                      ...f,
+                      carrier_tracking_id: e.target.value,
+                    }))
+                  }
+                  className={`w-full px-2.5 py-1.5 rounded border text-[12px] font-mono focus:outline-none ${
+                    darkMode
+                      ? "bg-[#0F172A] border-[#23304A] text-[#F1F5F9] focus:border-[#64748B]"
+                      : "bg-[#F8FAFC] border-[#CBD5E1] text-[#0F172A] focus:border-[#132642]"
+                  }`}
+                />
+              </div>
+
+              <label
+                className={`inline-flex items-center gap-2 text-[12px] font-medium cursor-pointer select-none ${bodyInk}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={customForm.carrier_gps_attached}
+                  onChange={(e) =>
+                    setCustomForm((f) => ({
+                      ...f,
+                      carrier_gps_attached: e.target.checked,
+                    }))
+                  }
+                  className="h-3.5 w-3.5 accent-[#132642] rounded cursor-pointer"
+                />
+                <span>Carrier GPS Coordinates Attached</span>
+              </label>
+
+              <div
+                className={`pt-3 border-t flex items-center justify-end gap-2 ${
+                  darkMode ? "border-[#23304A]" : "border-[#E2E8F0]"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => setCustomModalOpen(false)}
+                  className={`px-3 py-1.5 rounded border text-[12px] font-medium cursor-pointer ${
+                    darkMode
+                      ? "border-[#23304A] bg-[#0F172A] text-[#CBD5E1] hover:bg-[#1E293B]"
+                      : "border-[#E2E8F0] bg-[#FFFFFF] text-[#334155] hover:bg-[#F8FAFC]"
+                  }`}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className={`px-3.5 py-1.5 rounded text-[12px] font-medium cursor-pointer ${
+                    darkMode
+                      ? "bg-[#1E3A5F] text-[#F1F5F9] border border-[#3B82F6]/50 hover:bg-[#274B7A]"
+                      : "bg-[#132642] text-[#FFFFFF] hover:bg-[#1E3A5F]"
+                  }`}
+                >
+                  Run Audit
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Memory Bank Drawer */}
+      {memoryDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-[#0B1220]/60 no-print"
+          onClick={() => setMemoryDrawerOpen(false)}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Memory Bank"
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md h-full border-l flex flex-col ${
+              darkMode
+                ? "bg-[#111A2E] border-[#23304A] text-[#F1F5F9]"
+                : "bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A]"
+            }`}
+          >
+            <div
+              className={`px-4 py-3 border-b flex items-center justify-between gap-2 ${
+                darkMode ? "border-[#23304A]" : "border-[#E2E8F0]"
+              }`}
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <Database className="w-4 h-4 text-[#059669]" />
+                  <h3 className={`text-[14.5px] font-semibold ${headingInk}`}>
+                    Memory Bank ({memoryBank?.total_count ?? 0})
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1.5 mt-1">
+                  <span
+                    className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${
+                      memoryBank?.store_mode === "hindsight_cloud"
+                        ? darkMode
+                          ? "bg-[#064E3B]/60 text-[#6EE7B7] border-[#065F46]"
+                          : "bg-[#ECFDF5] text-[#065F46] border-[#A7F3D0]"
+                        : darkMode
+                        ? "bg-[#0F172A] text-[#94A3B8] border-[#23304A]"
+                        : "bg-[#F8FAFC] text-[#475569] border-[#E2E8F0]"
+                    }`}
+                  >
+                    {memoryBank?.store_mode === "hindsight_cloud"
+                      ? "hindsight_cloud"
+                      : "sqlite_fallback"}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void fetchMemories()}
+                  aria-label="Refresh memories"
+                  className={`p-1.5 rounded border cursor-pointer ${
+                    darkMode
+                      ? "border-[#23304A] text-[#CBD5E1] hover:bg-[#1E293B]"
+                      : "border-[#E2E8F0] text-[#475569] hover:bg-[#F8FAFC]"
+                  }`}
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${loadingMemories ? "animate-spin" : ""}`}
+                  />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMemoryDrawerOpen(false)}
+                  aria-label="Close drawer"
+                  className={`p-1.5 rounded border cursor-pointer ${
+                    darkMode
+                      ? "border-[#23304A] text-[#94A3B8] hover:text-[#F1F5F9]"
+                      : "border-[#E2E8F0] text-[#64748B] hover:text-[#0F172A]"
+                  }`}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2 dark-scrollbar">
+              {!memoryBank || memoryBank.memories.length === 0 ? (
+                <div className={`text-[12px] py-6 text-center ${mutedInk}`}>
+                  {loadingMemories ? "Loading memories..." : "No persisted memories found."}
+                </div>
+              ) : (
+                memoryBank.memories.map((mem) => {
+                  const plainTier = TIER_LABELS[mem.tier] || mem.tier;
+                  return (
+                    <div
+                      key={mem.id}
+                      className={`rounded border p-2.5 space-y-1 ${innerBox}`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                        <span
+                          title={`Hindsight tier: ${mem.tier}`}
+                          className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                            darkMode
+                              ? "bg-[#111A2E] text-[#CBD5E1] border-[#23304A]"
+                              : "bg-[#F4F7FA] text-[#132642] border-[#CBD5E1]"
+                          }`}
+                        >
+                          {plainTier}
+                        </span>
+                        <span className={`text-[10px] font-mono ${mutedInk}`}>
+                          BIN {mem.issuer_bin} · {mem.reason_code}
+                        </span>
+                      </div>
+                      <p
+                        className={`text-[11.5px] leading-snug whitespace-normal ${
+                          darkMode ? "text-[#CBD5E1]" : "text-[#334155]"
+                        }`}
+                      >
+                        {mem.content}
+                      </p>
+                      <div className="flex flex-wrap items-center justify-between gap-1 pt-0.5 font-mono text-[10px]">
+                        <span className={darkMode ? "text-[#93C5FD]" : "text-[#132642]"}>
+                          {mem.id}
+                        </span>
+                        <span className={mutedInk}>
+                          {new Date(mem.created_at).toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }

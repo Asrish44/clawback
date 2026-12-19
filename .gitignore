@@ -5,6 +5,7 @@ frontend/.env.local
 .env.*.local
 !.env.example
 !backend/.env.example
+!frontend/.env.example
 
 # Node / Next.js
 node_modules/
@@ -14,6 +15,7 @@ frontend/tsconfig.tsbuildinfo
 
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 *.pyc
 .venv/
@@ -24,6 +26,7 @@ venv/
 *.sqlite
 *.sqlite3
 
-# OS
+# OS & Archives
 .DS_Store
 Thumbs.db
+*.zip
