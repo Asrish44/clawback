@@ -98,7 +98,7 @@ Frontend listens on `http://localhost:3000`. On Vercel, set `NEXT_PUBLIC_API_URL
 - [Hindsight Docs](https://hindsight.vectorize.io/)
 - [Vectorize Agent Memory](https://vectorize.io/what-is-agent-memory)
 
-## Team The Mavericks
+## Team CodeCorps
 
 - **Asrish Varma** (Team Lead)
 - **Jayathi Naidu**
