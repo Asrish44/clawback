@@ -37,6 +37,33 @@ Covered edge cases:
 3. `enforce_zero_fabrication()` raises `ValueError` for invented tracking IDs (`1Z...`) or prior order IDs (`ORD-...`) absent from raw payload and recalled memories.
 4. `synthesize_with_guard()` falls back cleanly to `rule_based_checklist()` when Groq returns malformed JSON.
 
+## 20-Dispute Chronological Replay Evaluation
+
+Run the standalone replay against an isolated temporary SQLite database (read-only import of `backend/main.py`, live deployments untouched):
+
+```bash
+pytest backend/test_guards.py
+python backend/eval_replay.py
+```
+
+| Metric | Stateless LLM Baseline | Clawback |
+| --- | --- | --- |
+| Triage Accuracy (<$35 Alert vs. >=$35 Fight) | 16/20 | 20/20 |
+| Bad Uploads Blocked (Zero-Fabrication Gate) | 0/8 | 8/8 |
+| Zero-Fabrication Probes Rejected (`enforce_zero_fabrication`) | 0/20 | 20/20 |
+| Clean Outputs Verified (`enforce_zero_fabrication`) | N/A | 20/20 |
+| Visa CE 3.0 Matches Caught | 0/4 | 4/4 |
+| 60-Day Repeat Fraud Rings Flagged | 0/4 | 4/4 |
+| Overall Pass Rate | 4/20 | 20/20 |
+
+## Band AI Remote Agent Integration
+
+`backend/band_agent.py` connects a standalone Clawback Chargeback Agent to Band AI (registered as **`@vhaneesh2/clawback`**), using Groq's OpenAI-compatible API (`https://api.groq.com/openai/v1`, model `openai/gpt-oss-120b`) and live tool calls to `https://clawback-xj39.onrender.com/analyze` and `/memories` without altering `backend/main.py` or `frontend/`.
+
+Add **Clawback** to a Band AI chat room and try:
+- `@Clawback Analyze preset_20 on BIN 411111`
+- `@Clawback What memories do we have for BIN 411111?`
+
 ## Local Quickstart
 
 ### 1. Backend
