@@ -7,6 +7,14 @@ Unwritten issuing-bank evidence preferences drive a >35-point win-rate spread ac
 - **Frontend:** https://clawback-murex.vercel.app
 - **Backend API:** https://clawback-xj39.onrender.com
 
+## Why Clawback
+
+- **20-Dispute Chronological Replay Results:** Beats the Stateless LLM Baseline across every metric — Triage Accuracy `20/20` (vs. `16/20`), Bad Uploads Blocked `8/8` (vs. `0/8`), Zero-Fabrication Probes Rejected `20/20` (vs. `0/20`), Clean Outputs Verified `20/20`, Visa CE 3.0 Matches Caught `4/4` (vs. `0/4`), 60-Day Repeat Fraud Rings Flagged `4/4` (vs. `0/4`), and Overall Pass Rate `20/20` (vs. `4/20`).
+- **Live Band AI Remote Agent:** Connected as **`@vhaneesh2/clawback`** via `backend/band_agent.py`, calling the live `/analyze` and `/memories` endpoints inside Band AI chat rooms.
+- **Cost-Aware Action Triage:** Automatically routes negative-ROI disputes (`<$35` or low win probability) to Pre-Dispute Alerts while defending high-value claims (`≥$35`).
+- **"Teach It Live" Closed Loop:** Log any bank rejection reason via `POST /feedback` (`retain()`) and immediately watch the next `/analyze` recall adapt and lock the upload slot (`enforce_zero_fabrication()`).
+- **Resilient Fallback:** Cascades Groq `openai/gpt-oss-120b` → `qwen/qwen3-32b` → deterministic SQLite `rule_based_checklist()` fallback so bad tool calls never fabricate evidence.
+
 What to click in 10 seconds:
 - **Try `$20` vs. `$125` gate:** In the Live Dispute Simulator, switch the amount to `$20` to flip triage live from `FIGHT` to `ALERT (NEGATIVE ROI)`, then restore `$125`.
 - **Toggle GPS lock:** On Dispute `#5` or `#20`, check **Attach Carrier GPS Coordinates** to unlock the `BLOCKED: UPLOAD SLOT PROTECTED` gate into `READY TO SUBMIT · 1/1 UPLOAD SLOT UNLOCKED`.
