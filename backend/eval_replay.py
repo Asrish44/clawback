@@ -749,7 +749,7 @@ def _summarize_arm(records: list[dict[str, Any]], cases: list[ReplayCase]) -> di
     }
 
 
-def run_eval(*, live: bool, model: str, limit: int | None, cleanup: bool, output_path: Path) -> dict[str, Any]:
+def run_eval(*, live: bool, model: str, limit: int | None, cleanup: bool, output_path: Path, delay_s: float = 0.0) -> dict[str, Any]:
     cases = build_replay_cases()
     if limit is not None:
         cases = cases[: max(1, limit)]
@@ -759,7 +759,7 @@ def run_eval(*, live: bool, model: str, limit: int | None, cleanup: bool, output
     if groq_api_key:
         from groq import Groq
 
-        groq_client = Groq(api_key=groq_api_key, timeout=15.0, max_retries=1)
+        groq_client = Groq(api_key=groq_api_key, timeout=20.0, max_retries=2)
 
     run_id = uuid.uuid4().hex[:8]
     empty_bank_id = f"clawback-eval-empty-{run_id}"
@@ -861,6 +861,8 @@ def run_eval(*, live: bool, model: str, limit: int | None, cleanup: bool, output
                     dispute=case.dispute,
                     recalled_memories=b_memories,
                 )
+                if delay_s > 0:
+                    time.sleep(delay_s)
                 b_valid_c, b_total_c = _check_citations(b_dec, b_memories)
                 baseline_records.append(
                     {
@@ -916,6 +918,8 @@ def run_eval(*, live: bool, model: str, limit: int | None, cleanup: bool, output
                     dispute=case.dispute,
                     recalled_memories=t_memories,
                 )
+                if delay_s > 0:
+                    time.sleep(delay_s)
                 t_valid_c, t_total_c = _check_citations(t_dec, t_memories)
                 treatment_records.append(
                     {
@@ -1023,6 +1027,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"Groq model for both arms (default: {DEFAULT_MODEL}).")
     parser.add_argument("--limit", type=int, default=None, help="Optional limit on number of disputes to replay.")
     parser.add_argument("--no-cleanup", action="store_true", help="Keep throwaway Hindsight eval banks after run.")
+    parser.add_argument("--delay", type=float, default=0.0, help="Seconds to pause between Groq calls to avoid 429 bursts.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help=f"JSON output path (default: {DEFAULT_OUTPUT}).")
     return parser.parse_args()
 
@@ -1035,4 +1040,5 @@ if __name__ == "__main__":
         limit=args.limit,
         cleanup=not args.no_cleanup,
         output_path=args.output,
+        delay_s=args.delay,
     )
