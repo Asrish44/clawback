@@ -124,6 +124,95 @@ interface AuditResponse {
   memory_trace: MemoryTraceEntry[];
   memory_backend: string;
   llm_backend: string;
+  active_policies?: PolicyItem[];
+  superseded_policies?: PolicyItem[];
+}
+
+interface PolicyItem {
+  rule_id: string;
+  document_id: string;
+  issuer_bin: string;
+  reason_code: string;
+  rule_key: string;
+  version: number;
+  text: string;
+  status: string;
+  superseded_by: string | null;
+  created_at: string;
+}
+
+interface TraceCall {
+  op: string;
+  bank_id: string;
+  backend: string;
+  latency_ms: number;
+  memory_ids: string[];
+  error: string | null;
+  timestamp: string;
+}
+
+interface TraceResponse {
+  merchant_bank_prefix: string;
+  shared_bank_id: string;
+  memory_backend: string;
+  hindsight_error: string | null;
+  calls: TraceCall[];
+}
+
+interface CompareArm {
+  triage_action: "FIGHT" | "ALERT";
+  upload_blocked: boolean;
+  missing_fields: string[];
+  ce3_qualified: boolean;
+  repeat_fraud_flagged: boolean;
+  cited_memory_ids: string[];
+  rationale: string;
+  latency_ms: number;
+  llm_backend: string;
+  memory_count: number;
+  recall_latency_ms?: number;
+  valid_citations?: number;
+  total_citations?: number;
+}
+
+interface CompareResponse {
+  dispute_id: string;
+  model: string;
+  memory_backend: string;
+  hindsight_error: string | null;
+  memory_off: CompareArm;
+  memory_on: CompareArm;
+  diff: {
+    triage_changed: boolean;
+    upload_block_changed: boolean;
+    ce3_changed: boolean;
+    fraud_changed: boolean;
+    citations_added: number;
+  };
+}
+
+interface SmokeEvalResponse {
+  run_id: string;
+  timestamp: string;
+  memory_backend: string;
+  hindsight_reachable: boolean;
+  hindsight_error: string | null;
+  llm_backends: string[];
+  total_latency_ms: number;
+  passed_count: number;
+  total_cases: number;
+  cases: {
+    case: string;
+    dispute_id: string;
+    passed: boolean;
+    expected: Record<string, unknown>;
+    actual: Record<string, unknown>;
+    cited_memory_ids: string[];
+    memory_backend: string;
+    llm_backend: string;
+    latency_ms: number;
+    recall_latency_ms: number;
+  }[];
 }
 
 interface FeedbackResponse {
@@ -150,6 +239,35 @@ interface MemoriesResponse {
   total_count: number;
   store_mode: "hindsight_cloud" | "sqlite_fallback";
   memories: MemoryBankItem[];
+  hindsight_error?: string | null;
+}
+
+interface HealthResponse {
+  status: string;
+  memory_backend: "hindsight" | "sqlite";
+  hindsight_reachable: boolean;
+  hindsight_base_url: string;
+  hindsight_key_configured: boolean;
+  hindsight_error: string | null;
+  last_success_at: string | null;
+  llm_backend: string;
+  groq_key_configured: boolean;
+  bank_id: string;
+  timestamp: string;
+}
+
+interface PlaybookResponse {
+  issuer_bin: string;
+  reason_code: string;
+  query: string;
+  playbook: string | null;
+  stored_facts?: { id: string; tier: string; text: string }[];
+  cited_memory_ids: string[];
+  memory_backend: "hindsight" | "sqlite_fallback";
+  source: "hindsight_reflect" | "sqlite_fallback";
+  reflect_available: boolean;
+  latency_ms: number;
+  error: string | null;
 }
 
 const TIER_LABELS: Record<string, string> = {
@@ -182,6 +300,28 @@ export default function WorkbenchPage() {
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState<boolean>(false);
   const [memoryBank, setMemoryBank] = useState<MemoriesResponse | null>(null);
   const [loadingMemories, setLoadingMemories] = useState<boolean>(false);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [playbook, setPlaybook] = useState<PlaybookResponse | null>(null);
+  const [loadingPlaybook, setLoadingPlaybook] = useState<boolean>(false);
+
+  const [policyInput, setPolicyInput] = useState<string>("");
+  const [teachingPolicy, setTeachingPolicy] = useState<boolean>(false);
+  const [policyNotice, setPolicyNotice] = useState<string | null>(null);
+  const [activePolicies, setActivePolicies] = useState<PolicyItem[]>([]);
+  const [supersededPolicies, setSupersededPolicies] = useState<PolicyItem[]>([]);
+
+  const [compareOpen, setCompareOpen] = useState<boolean>(false);
+  const [compareResult, setCompareResult] = useState<CompareResponse | null>(null);
+  const [loadingCompare, setLoadingCompare] = useState<boolean>(false);
+
+  const [traceDrawerOpen, setTraceDrawerOpen] = useState<boolean>(false);
+  const [traceData, setTraceData] = useState<TraceResponse | null>(null);
+  const [loadingTrace, setLoadingTrace] = useState<boolean>(false);
+
+  const [smokeModalOpen, setSmokeModalOpen] = useState<boolean>(false);
+  const [smokeResult, setSmokeResult] = useState<SmokeEvalResponse | null>(null);
+  const [loadingSmoke, setLoadingSmoke] = useState<boolean>(false);
+  const [smokeError, setSmokeError] = useState<string | null>(null);
 
   const [customModalOpen, setCustomModalOpen] = useState<boolean>(false);
   const [customDispute, setCustomDispute] = useState<DisputePayload | null>(null);
@@ -201,6 +341,152 @@ export default function WorkbenchPage() {
   const abortCtrlRef = useRef<AbortController | null>(null);
   const amountDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const fetchHealth = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/health`);
+      if (!res.ok) return;
+      const data: HealthResponse = await res.json();
+      setHealth(data);
+    } catch {
+      setHealth(null);
+    }
+  }, []);
+
+  const fetchPlaybook = useCallback(
+    async (issuerBin: string, reasonCode: string, cardNetwork: string) => {
+      setLoadingPlaybook(true);
+      try {
+        const params = new URLSearchParams({
+          bin: issuerBin,
+          reason_code: reasonCode,
+          card_network: cardNetwork,
+        });
+        const res = await fetch(`${API_BASE}/playbook?${params.toString()}`);
+        if (!res.ok) return;
+        const data: PlaybookResponse = await res.json();
+        setPlaybook(data);
+      } catch {
+        // Leave existing playbook state untouched
+      } finally {
+        setLoadingPlaybook(false);
+        void fetchHealth();
+      }
+    },
+    [fetchHealth]
+  );
+
+  const fetchTrace = useCallback(async () => {
+    setLoadingTrace(true);
+    try {
+      const res = await fetch(`${API_BASE}/trace`);
+      if (!res.ok) return;
+      const data: TraceResponse = await res.json();
+      setTraceData(data);
+    } catch {
+      // Keep previous trace snapshot
+    } finally {
+      setLoadingTrace(false);
+    }
+  }, []);
+
+  const fetchPolicies = useCallback(async (issuerBin: string, reasonCode: string) => {
+    try {
+      const params = new URLSearchParams({ bin: issuerBin, reason_code: reasonCode });
+      const res = await fetch(`${API_BASE}/policies?${params.toString()}`);
+      if (!res.ok) return;
+      const data: { active: PolicyItem[]; superseded: PolicyItem[] } = await res.json();
+      setActivePolicies(data.active || []);
+      setSupersededPolicies(data.superseded || []);
+    } catch {
+      // Ignore policy fetch errors
+    }
+  }, []);
+
+  const handleTeachPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeDispute || !policyInput.trim()) return;
+    setTeachingPolicy(true);
+    setPolicyNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`${API_BASE}/policies/teach`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          issuer_bin: activeDispute.issuer_bin,
+          reason_code: activeDispute.reason_code,
+          rule_key: "delivery_proof",
+          rule_text: policyInput.trim(),
+          merchant_id: activeDispute.merchant_id,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Policy update failed (${res.status})`);
+      }
+      const data = await res.json();
+      auditCacheRef.current.clear();
+      setActivePolicies(data.active_rule ? [data.active_rule] : []);
+      setSupersededPolicies(data.superseded_rules || []);
+      setPolicyNotice(
+        `Saved to ${data.memory_backend} · doc ${data.document_id} (prior rule marked SUPERSEDED)`
+      );
+      setPolicyInput("");
+      await runAnalyze(activeDispute);
+      void fetchMemories();
+      void fetchTrace();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to save issuer rule");
+    } finally {
+      setTeachingPolicy(false);
+    }
+  };
+
+  const handleRunCompare = async () => {
+    if (!activeDispute) return;
+    setCompareOpen(true);
+    setLoadingCompare(true);
+    setCompareResult(null);
+    try {
+      const res = await fetch(`${API_BASE}/compare`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(activeDispute),
+      });
+      if (!res.ok) {
+        throw new Error(`Compare failed (${res.status})`);
+      }
+      const data: CompareResponse = await res.json();
+      setCompareResult(data);
+      void fetchTrace();
+      void fetchHealth();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Compare request failed");
+    } finally {
+      setLoadingCompare(false);
+    }
+  };
+
+  const handleRunSmokeEval = async () => {
+    setSmokeModalOpen(true);
+    setLoadingSmoke(true);
+    setSmokeError(null);
+    try {
+      const res = await fetch(`${API_BASE}/eval/smoke`, { method: "POST" });
+      if (!res.ok) {
+        const body = await res.text();
+        throw new Error(`Smoke eval failed (${res.status}): ${body.slice(0, 140)}`);
+      }
+      const data: SmokeEvalResponse = await res.json();
+      setSmokeResult(data);
+      void fetchTrace();
+      void fetchHealth();
+    } catch (err) {
+      setSmokeError(err instanceof Error ? err.message : "Smoke eval failed");
+    } finally {
+      setLoadingSmoke(false);
+    }
+  };
+
   const fetchMemories = useCallback(async () => {
     setLoadingMemories(true);
     try {
@@ -217,13 +503,16 @@ export default function WorkbenchPage() {
 
   useEffect(() => {
     void fetchMemories();
-  }, [fetchMemories]);
+    void fetchHealth();
+  }, [fetchMemories, fetchHealth]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setCustomModalOpen(false);
         setMemoryDrawerOpen(false);
+        setTraceDrawerOpen(false);
+        setSmokeModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -291,6 +580,8 @@ export default function WorkbenchPage() {
       if (seq !== analyzeSeqRef.current) return;
       setAudit(data);
       setTraceLog(data.memory_trace || []);
+      if (data.active_policies) setActivePolicies(data.active_policies);
+      if (data.superseded_policies) setSupersededPolicies(data.superseded_policies);
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") return;
       if (seq !== analyzeSeqRef.current) return;
@@ -581,6 +872,7 @@ export default function WorkbenchPage() {
       );
       setRejectionReason("");
       void fetchMemories();
+      void fetchHealth();
     } catch (err) {
       setErrorMsg(
         err instanceof Error ? err.message : "Failed to log bank decision"
@@ -593,6 +885,9 @@ export default function WorkbenchPage() {
   const recallLatency = audit?.recall_latency_ms ?? 0;
   const uploadBlocked = audit?.clawback_audit?.upload_blocked ?? false;
   const isAlert = audit?.triage_action === "ALERT";
+  const isHindsightLive =
+    audit?.memory_backend === "hindsight" ||
+    (audit === null && health?.hindsight_reachable === true);
 
   const surfaceCard = darkMode
     ? "bg-[#111A2E] border-[#23304A]"
@@ -663,14 +958,32 @@ export default function WorkbenchPage() {
 
           <div className="flex items-center gap-2 no-print">
             <div
+              title={
+                isHindsightLive
+                  ? `Connected to ${health?.hindsight_base_url || "Hindsight Cloud"}`
+                  : health?.hindsight_error ||
+                    "Hindsight Cloud unreachable — serving local SQLite fallback"
+              }
               className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[12px] font-medium ${
-                darkMode
-                  ? "border-[#23304A] bg-[#111A2E] text-[#F1F5F9]"
-                  : "border-[#E2E8F0] bg-[#F8FAFC] text-[#0F172A]"
+                isHindsightLive
+                  ? darkMode
+                    ? "border-[#065F46] bg-[#064E3B]/40 text-[#6EE7B7]"
+                    : "border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46]"
+                  : darkMode
+                  ? "border-[#78350F] bg-[#451A03]/50 text-[#FCD34D]"
+                  : "border-[#FCD34D] bg-[#FFFBEB] text-[#92400E]"
               }`}
             >
-              <span className="h-2 w-2 rounded-full bg-[#059669]" />
-              <span>Hindsight Memory: Active</span>
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isHindsightLive ? "bg-[#059669]" : "bg-[#D97706]"
+                }`}
+              />
+              <span>
+                {isHindsightLive
+                  ? "Hindsight Cloud ● Live"
+                  : "Local SQLite Fallback (Hindsight Unreachable)"}
+              </span>
             </div>
             <button
               type="button"
@@ -683,6 +996,34 @@ export default function WorkbenchPage() {
             >
               <Database className="w-3.5 h-3.5 text-[#059669]" />
               <span>Memory Bank ({memoryBank?.total_count ?? "–"})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTraceDrawerOpen(true);
+                void fetchTrace();
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium cursor-pointer transition-colors ${
+                darkMode
+                  ? "border-[#23304A] bg-[#111A2E] text-[#F1F5F9] hover:bg-[#1E293B]"
+                  : "border-[#E2E8F0] bg-[#FFFFFF] text-[#132642] hover:bg-[#F4F7FA]"
+              }`}
+            >
+              <Terminal className="w-3.5 h-3.5 text-[#059669]" />
+              <span>Live Hindsight Trace</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRunSmokeEval()}
+              disabled={loadingSmoke}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium cursor-pointer transition-colors disabled:opacity-50 ${
+                darkMode
+                  ? "border-[#3B82F6]/50 bg-[#1E3A5F] text-[#F1F5F9] hover:bg-[#274B7A]"
+                  : "border-[#132642] bg-[#132642] text-[#FFFFFF] hover:bg-[#1E3A5F]"
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{loadingSmoke ? "Verifying..." : "Verify Live Memory"}</span>
             </button>
             <button
               type="button"
@@ -798,6 +1139,20 @@ export default function WorkbenchPage() {
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Custom Dispute</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleRunCompare()}
+              disabled={!activeDispute || loadingCompare}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[12px] font-medium transition-colors cursor-pointer border disabled:opacity-50 ${
+                darkMode
+                  ? "bg-[#0F172A] text-[#93C5FD] border-[#2563EB]/50 hover:bg-[#1E293B]"
+                  : "bg-[#EFF6FF] text-[#1E3A8A] border-[#BFDBFE] hover:bg-[#DBEAFE]"
+              }`}
+            >
+              <span>
+                {loadingCompare ? "Comparing..." : "Compare: Memory OFF vs. ON"}
+              </span>
             </button>
           </div>
 
@@ -1524,7 +1879,7 @@ export default function WorkbenchPage() {
                   <Database className="w-3 h-3 text-[#34D399]" />
                   {audit?.memory_backend === "hindsight"
                     ? "Live Cloud"
-                    : "Local Backup"}
+                    : "Local SQLite Fallback"}
                 </span>
                 <span
                   className={`px-1.5 py-0.5 rounded border ${
@@ -1679,6 +2034,323 @@ export default function WorkbenchPage() {
             </div>
           </div>
         </section>
+
+        {/* Issuer Defense Playbook (Hindsight reflect()) */}
+        <section className={`border rounded-md p-3 ${surfaceCard}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-[#E2E8F0]/60">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`text-[11px] font-mono font-semibold uppercase tracking-wider ${headingInk}`}
+              >
+                Issuer Defense Playbook · reflect()
+              </span>
+              {playbook && (
+                <span
+                  className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${
+                    playbook.reflect_available && playbook.memory_backend === "hindsight"
+                      ? darkMode
+                        ? "bg-[#064E3B]/60 text-[#6EE7B7] border-[#065F46]"
+                        : "bg-[#ECFDF5] text-[#065F46] border-[#A7F3D0]"
+                      : darkMode
+                      ? "bg-[#451A03]/60 text-[#FCD34D] border-[#78350F]"
+                      : "bg-[#FFFBEB] text-[#92400E] border-[#FCD34D]"
+                  }`}
+                >
+                  {playbook.reflect_available && playbook.memory_backend === "hindsight"
+                    ? `Hindsight reflect() · Live Cloud (${playbook.latency_ms} ms)`
+                    : `sqlite_fallback · reflect() Unavailable (${playbook.latency_ms} ms)`}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={!activeDispute || loadingPlaybook}
+              onClick={() => {
+                if (!activeDispute) return;
+                void fetchPlaybook(
+                  activeDispute.issuer_bin,
+                  activeDispute.reason_code,
+                  activeDispute.card_network
+                );
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-[11.5px] font-medium cursor-pointer disabled:opacity-50 no-print ${
+                darkMode
+                  ? "bg-[#1E3A5F] text-[#F1F5F9] border-[#3B82F6]/50 hover:bg-[#274B7A]"
+                  : "bg-[#132642] text-[#FFFFFF] border-[#132642] hover:bg-[#1E3A5F]"
+              }`}
+            >
+              <RefreshCw className={`w-3 h-3 ${loadingPlaybook ? "animate-spin" : ""}`} />
+              <span>{loadingPlaybook ? "Running reflect()..." : playbook ? "Refresh Playbook" : "Generate Playbook"}</span>
+            </button>
+          </div>
+
+          {!playbook ? (
+            <p className={`text-[12px] ${mutedInk}`}>
+              Click <strong>Generate Playbook</strong> to call Hindsight{" "}
+              <code className="font-mono text-[11px]">reflect()</code> for{" "}
+              {activeDispute
+                ? `BIN ${activeDispute.issuer_bin} (${activeDispute.card_network} ${activeDispute.reason_code})`
+                : "the active issuer BIN"}
+              .
+            </p>
+          ) : playbook.reflect_available && playbook.playbook ? (
+            <div className={`rounded border p-2.5 space-y-2 ${innerBox}`}>
+              <p className={`text-[12px] leading-relaxed whitespace-pre-wrap ${bodyInk}`}>
+                {playbook.playbook}
+              </p>
+              {playbook.cited_memory_ids.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-[#E2E8F0]/50">
+                  <span className={`text-[10px] font-mono uppercase tracking-wider ${mutedInk}`}>
+                    Cited Memories:
+                  </span>
+                  {playbook.cited_memory_ids.map((id) => (
+                    <span
+                      key={id}
+                      className={`px-1.5 py-0.5 rounded border text-[10.5px] font-mono ${
+                        darkMode
+                          ? "bg-[#111A2E] border-[#23304A] text-[#93C5FD]"
+                          : "bg-[#F4F7FA] border-[#CBD5E1] text-[#132642]"
+                      }`}
+                    >
+                      {id}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className={`rounded border p-2.5 space-y-2 ${innerBox}`}>
+              <div
+                className={`text-[11.5px] font-medium ${
+                  darkMode ? "text-[#FCD34D]" : "text-[#92400E]"
+                }`}
+              >
+                Live <code className="font-mono">reflect()</code> unavailable:{" "}
+                <span className="font-mono text-[11px]">
+                  {playbook.error || "Hindsight Cloud unreachable"}
+                </span>
+              </div>
+              {playbook.stored_facts && playbook.stored_facts.length > 0 && (
+                <div>
+                  <div className={`text-[10px] font-mono uppercase tracking-wider mb-1 ${mutedInk}`}>
+                    Stored Local SQLite Facts (raw rows, not reflect() synthesis)
+                  </div>
+                  <ul className="space-y-1">
+                    {playbook.stored_facts.map((fact) => (
+                      <li key={fact.id} className={`text-[11.5px] flex items-start gap-2 ${bodyInk}`}>
+                        <span
+                          className={`px-1 py-0.5 rounded border text-[9.5px] font-mono shrink-0 ${
+                            darkMode
+                              ? "bg-[#111A2E] border-[#23304A] text-[#93C5FD]"
+                              : "bg-[#F4F7FA] border-[#CBD5E1] text-[#132642]"
+                          }`}
+                        >
+                          {fact.id}
+                        </span>
+                        <span>{fact.text}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {/* Teach New Issuer Rule (Policy Supersession) */}
+        <section className={`border rounded-md p-3 no-print ${surfaceCard}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 mb-2 border-b border-[#E2E8F0]/60">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`text-[11px] font-mono font-semibold uppercase tracking-wider ${headingInk}`}
+              >
+                Teach New Issuer Rule · Policy Supersession
+              </span>
+              <span className={`text-[10.5px] font-mono ${mutedInk}`}>
+                PII scrubbed before shared bank <code className="font-mono">clawback-issuer-intel</code>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setPolicyInput(
+                  `BIN ${activeDispute?.issuer_bin || "411111"} Visa ${activeDispute?.reason_code || "10.4"} now requires carrier GPS coordinates within 25m of shipping address plus signed porch photo timestamp.`
+                )
+              }
+              className={`px-2 py-0.5 rounded border text-[11px] font-medium cursor-pointer ${
+                darkMode
+                  ? "bg-[#0F172A] border-[#23304A] text-[#CBD5E1] hover:bg-[#1E293B]"
+                  : "bg-[#FFFFFF] border-[#CBD5E1] text-[#132642] hover:bg-[#F8FAFC]"
+              }`}
+            >
+              1-Click Sample: Tighten GPS Rule
+            </button>
+          </div>
+
+          <form onSubmit={handleTeachPolicy} className="flex flex-wrap items-center gap-2 mb-2">
+            <input
+              type="text"
+              value={policyInput}
+              onChange={(e) => setPolicyInput(e.target.value)}
+              placeholder={`Enter updated rule for BIN ${activeDispute?.issuer_bin || "411111"} (e.g. tighten GPS delivery proof)...`}
+              className={`flex-1 min-w-[260px] px-2.5 py-1.5 rounded border text-[12px] placeholder:text-[#94A3B8] focus:outline-none ${
+                darkMode
+                  ? "border-[#23304A] bg-[#0F172A] text-[#F1F5F9] focus:border-[#64748B]"
+                  : "border-[#CBD5E1] bg-[#FFFFFF] text-[#0F172A] focus:border-[#132642]"
+              }`}
+            />
+            <button
+              type="submit"
+              disabled={teachingPolicy || !policyInput.trim() || !activeDispute}
+              className={`px-3 py-1.5 rounded text-[12px] font-medium cursor-pointer disabled:opacity-50 ${
+                darkMode
+                  ? "bg-[#1E3A5F] text-[#F1F5F9] border border-[#3B82F6]/50 hover:bg-[#274B7A]"
+                  : "bg-[#132642] text-[#FFFFFF] hover:bg-[#1E3A5F]"
+              }`}
+            >
+              {teachingPolicy ? "Retaining..." : "Save & Supersede"}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!activeDispute) return;
+                void fetchPolicies(activeDispute.issuer_bin, activeDispute.reason_code);
+              }}
+              className={`px-2 py-1.5 rounded border text-[11px] font-mono cursor-pointer ${
+                darkMode
+                  ? "border-[#23304A] bg-[#0F172A] text-[#94A3B8] hover:text-[#F1F5F9]"
+                  : "border-[#E2E8F0] bg-[#FFFFFF] text-[#475569] hover:text-[#0F172A]"
+              }`}
+            >
+              Refresh
+            </button>
+          </form>
+
+          {policyNotice && (
+            <div className="text-[11px] font-mono text-[#065F46] bg-[#ECFDF5] border border-[#A7F3D0] px-2 py-1 rounded mb-2">
+              {policyNotice}
+            </div>
+          )}
+
+          {(activePolicies.length > 0 || supersededPolicies.length > 0) && (
+            <div className="space-y-1.5">
+              {activePolicies.map((pol) => (
+                <div
+                  key={pol.rule_id}
+                  className={`rounded border px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 ${
+                    darkMode
+                      ? "bg-[#064E3B]/30 border-[#065F46]"
+                      : "bg-[#ECFDF5] border-[#A7F3D0]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <span className="px-1.5 py-0.5 rounded bg-[#059669] text-[#FFFFFF] text-[9.5px] font-mono font-semibold">
+                      ACTIVE v{pol.version}
+                    </span>
+                    <span className={`text-[11.5px] font-medium ${bodyInk}`}>{pol.text}</span>
+                  </div>
+                  <span className={`text-[10px] font-mono ${mutedInk}`}>{pol.document_id}</span>
+                </div>
+              ))}
+              {supersededPolicies.map((pol) => (
+                <div
+                  key={pol.rule_id}
+                  className={`rounded border px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 opacity-80 ${innerBox}`}
+                >
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono font-semibold ${
+                        darkMode
+                          ? "bg-[#451A03]/60 text-[#FCD34D] border-[#78350F]"
+                          : "bg-[#FEF3C7] text-[#92400E] border-[#FDE68A]"
+                      }`}
+                    >
+                      SUPERSEDED v{pol.version}
+                    </span>
+                    <span className={`text-[11.5px] line-through ${mutedInk}`}>{pol.text}</span>
+                  </div>
+                  <span className={`text-[10px] font-mono ${mutedInk}`}>
+                    replaced by {pol.superseded_by || "newer rule"}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Side-by-Side Same-Model Comparison (Memory OFF vs. ON) */}
+        {compareOpen && (
+          <section className={`border rounded-md p-3 no-print ${surfaceCard}`}>
+            <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[#E2E8F0]/60">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className={`text-[11px] font-mono font-semibold uppercase tracking-wider ${headingInk}`}>
+                  Same-Model A/B Comparison · Memory OFF vs. ON
+                </span>
+                {compareResult && (
+                  <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${innerBox} ${mutedInk}`}>
+                    model: {compareResult.model} · backend: {compareResult.memory_backend}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompareOpen(false)}
+                className={`p-1 rounded border cursor-pointer ${innerBox} ${mutedInk}`}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            {loadingCompare ? (
+              <p className={`text-[12px] ${mutedInk}`}>
+                Running identical Groq prompt with empty memory vs. recalled memory...
+              </p>
+            ) : compareResult ? (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className={`rounded border p-2.5 space-y-1.5 ${innerBox}`}>
+                  <div className="flex items-center justify-between">
+                    <span className={`text-[11px] font-mono font-semibold ${mutedInk}`}>
+                      MEMORY OFF (0 memories)
+                    </span>
+                    <span className={`text-[10.5px] font-mono ${mutedInk}`}>
+                      {compareResult.memory_off.latency_ms} ms · {compareResult.memory_off.llm_backend}
+                    </span>
+                  </div>
+                  <div className="text-[12px] font-mono font-semibold">
+                    Triage: {compareResult.memory_off.triage_action} · Upload Blocked:{" "}
+                    {String(compareResult.memory_off.upload_blocked)} · CE 3.0:{" "}
+                    {String(compareResult.memory_off.ce3_qualified)} · Fraud:{" "}
+                    {String(compareResult.memory_off.repeat_fraud_flagged)}
+                  </div>
+                  <p className={`text-[11.5px] ${mutedInk}`}>{compareResult.memory_off.rationale}</p>
+                  <div className={`text-[10.5px] font-mono ${mutedInk}`}>
+                    Citations: {compareResult.memory_off.cited_memory_ids.length || 0}
+                  </div>
+                </div>
+                <div className={`rounded border p-2.5 space-y-1.5 ${innerBox}`}>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-mono font-semibold text-[#059669]">
+                      MEMORY ON ({compareResult.memory_on.memory_count} memories · {compareResult.memory_backend})
+                    </span>
+                    <span className={`text-[10.5px] font-mono ${mutedInk}`}>
+                      {compareResult.memory_on.latency_ms} ms · {compareResult.memory_on.llm_backend}
+                    </span>
+                  </div>
+                  <div className="text-[12px] font-mono font-semibold">
+                    Triage: {compareResult.memory_on.triage_action} · Upload Blocked:{" "}
+                    {String(compareResult.memory_on.upload_blocked)} · CE 3.0:{" "}
+                    {String(compareResult.memory_on.ce3_qualified)} · Fraud:{" "}
+                    {String(compareResult.memory_on.repeat_fraud_flagged)}
+                  </div>
+                  <p className={`text-[11.5px] ${bodyInk}`}>{compareResult.memory_on.rationale}</p>
+                  <div className={`text-[10.5px] font-mono ${mutedInk}`}>
+                    Valid Citations: {compareResult.memory_on.valid_citations}/{compareResult.memory_on.total_citations} (
+                    {compareResult.memory_on.cited_memory_ids.join(", ") || "none"})
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </section>
+        )}
       </main>
 
       {/* Custom Dispute Modal */}
@@ -2048,6 +2720,193 @@ export default function WorkbenchPage() {
               )}
             </div>
           </aside>
+        </div>
+      )}
+
+      {/* Live Hindsight Trace Drawer */}
+      {traceDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-[#0B1220]/60 no-print"
+          onClick={() => setTraceDrawerOpen(false)}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="Live Hindsight Trace"
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-lg h-full border-l flex flex-col ${
+              darkMode
+                ? "bg-[#111A2E] border-[#23304A] text-[#F1F5F9]"
+                : "bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A]"
+            }`}
+          >
+            <div
+              className={`px-4 py-3 border-b flex items-center justify-between gap-2 ${
+                darkMode ? "border-[#23304A]" : "border-[#E2E8F0]"
+              }`}
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-[#059669]" />
+                  <h3 className={`text-[14.5px] font-semibold ${headingInk}`}>
+                    Live Hindsight Trace
+                  </h3>
+                </div>
+                <p className={`text-[10.5px] font-mono mt-0.5 ${mutedInk}`}>
+                  Banks: {traceData?.merchant_bank_prefix || "clawback-merchant-"}* ·{" "}
+                  {traceData?.shared_bank_id || "clawback-issuer-intel"}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void fetchTrace()}
+                  className={`p-1.5 rounded border cursor-pointer ${innerBox}`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${loadingTrace ? "animate-spin" : ""}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTraceDrawerOpen(false)}
+                  className={`p-1.5 rounded border cursor-pointer ${innerBox}`}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-2 dark-scrollbar">
+              {!traceData || traceData.calls.length === 0 ? (
+                <div className={`text-[12px] py-6 text-center ${mutedInk}`}>
+                  No Hindsight calls recorded yet.
+                </div>
+              ) : (
+                traceData.calls.map((c, idx) => (
+                  <div key={`${c.timestamp}-${idx}`} className={`rounded border p-2.5 space-y-1 font-mono text-[11px] ${innerBox}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-semibold text-[#059669]">{c.op}</span>
+                        <span className={`px-1.5 py-0.5 rounded border text-[9.5px] ${surfaceCard}`}>
+                          {c.bank_id}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[10px]">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border ${
+                            c.backend === "hindsight"
+                              ? "bg-[#ECFDF5] text-[#065F46] border-[#A7F3D0]"
+                              : "bg-[#FFFBEB] text-[#92400E] border-[#FCD34D]"
+                          }`}
+                        >
+                          {c.backend}
+                        </span>
+                        <span className={mutedInk}>{c.latency_ms} ms</span>
+                      </div>
+                    </div>
+                    <div className={`text-[10px] ${mutedInk}`}>
+                      IDs: {c.memory_ids.length > 0 ? c.memory_ids.join(", ") : "none"}
+                    </div>
+                    {c.error && (
+                      <div className="text-[10px] text-[#B45309] break-words">
+                        {c.error}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Verify Live Memory (POST /eval/smoke) Modal */}
+      {smokeModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1220]/60 p-4 no-print"
+          onClick={() => setSmokeModalOpen(false)}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Verify Live Memory"
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-2xl rounded-md border overflow-hidden ${
+              darkMode
+                ? "bg-[#111A2E] border-[#23304A] text-[#F1F5F9]"
+                : "bg-[#FFFFFF] border-[#CBD5E1] text-[#0F172A]"
+            }`}
+          >
+            <div className={`flex items-center justify-between px-4 py-3 border-b ${darkMode ? "border-[#23304A]" : "border-[#E2E8F0]"}`}>
+              <div>
+                <h3 className={`text-[14.5px] font-semibold ${headingInk}`}>
+                  Live Memory Verification · POST /eval/smoke
+                </h3>
+                <p className={`text-[11px] font-mono ${mutedInk}`}>
+                  Rate-limited (5 runs / 60s) · Zero hardcoded metrics
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSmokeModalOpen(false)}
+                className={`p-1 rounded border cursor-pointer ${innerBox}`}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 max-h-[70vh] overflow-y-auto">
+              {loadingSmoke && (
+                <div className={`text-[12px] ${mutedInk}`}>Running 4 live disputes against backend...</div>
+              )}
+              {smokeError && (
+                <div className="text-[12px] font-mono text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded p-2">
+                  {smokeError}
+                </div>
+              )}
+              {smokeResult && (
+                <>
+                  <div className={`rounded border p-2.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11.5px] ${innerBox}`}>
+                    <span>
+                      Result: <strong>{smokeResult.passed_count}/{smokeResult.total_cases}</strong> passed ·{" "}
+                      {smokeResult.total_latency_ms} ms
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded border text-[10.5px] ${
+                        smokeResult.memory_backend === "hindsight"
+                          ? "bg-[#ECFDF5] text-[#065F46] border-[#A7F3D0]"
+                          : "bg-[#FFFBEB] text-[#92400E] border-[#FCD34D]"
+                      }`}
+                    >
+                      {smokeResult.memory_backend} · {smokeResult.llm_backends.join(", ")}
+                    </span>
+                  </div>
+                  {smokeResult.hindsight_error && (
+                    <div className="text-[11px] font-mono text-[#92400E] bg-[#FFFBEB] border border-[#FCD34D] rounded p-2 break-words">
+                      Hindsight error: {smokeResult.hindsight_error}
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    {smokeResult.cases.map((c) => (
+                      <div key={c.case} className={`rounded border p-2 font-mono text-[11px] flex flex-wrap items-center justify-between gap-2 ${innerBox}`}>
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9.5px] font-semibold ${
+                              c.passed ? "bg-[#059669] text-[#FFFFFF]" : "bg-[#DC2626] text-[#FFFFFF]"
+                            }`}
+                          >
+                            {c.passed ? "PASS" : "FAIL"}
+                          </span>
+                          <span>{c.case}</span>
+                          <span className={mutedInk}>({c.dispute_id})</span>
+                        </div>
+                        <span className={mutedInk}>
+                          {c.memory_backend} · {c.llm_backend} · {c.latency_ms} ms
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>
